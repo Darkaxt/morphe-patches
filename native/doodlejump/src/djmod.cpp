@@ -522,22 +522,32 @@ static void spawn_single_use_bridge(void* game, float new_y, bool fade_in) {
     insert_platform_sorted(game, p);
 }
 
-// Guarantees no unpassable vertical gap (> 130 units; max jump height is ~168):
-// 1. Off-screen first (zero visible pop-in): scans up to screen_top + 300 and bridges
-//    any >130-unit gap above the visible top edge (y >= screen_top + 6) as soon as new
-//    platforms/patterns spawn, plus keeps top_y <= screen_top - 105 populated at screen_top + 10.
-// 2. Softlock rescue only when falling (vy < 0): if an unreachable >135-unit gap still
-//    sits directly above the Doodler (e.g. after using a single-use platform and falling
-//    back down), smoothly fades in a single-use bridge instead of trapping the player.
-static void ensure_reachable_gaps(void* game) {
-    auto*& pool_b = field<void**>(game, offsets::kPoolBegin);
-    auto*& pool_e = field<void**>(game, offsets::kPoolEnd);
-    if ((pool_e - pool_b) <= 12) return; // keep healthy pool headroom
+// Highest world Y the Doodler has reached this run (world Y = kWorldY + screen Y).
+static float g_peakClimbWorldY = 0.0f;
 
+// Keeps already-climbed height climbable after a fall: bridges any vertical gap > 130 units
+// (max jump height is ~168) that the fall left behind (used single-use or broken platforms,
+// killed monsters, used springs). Only gaps whose upper platform lies at or below the peak
+// the Doodler reached are touched, so unclimbed level sections stay exactly as generated
+// (some expect jumping off monsters).
+// 1. Off-screen first (zero visible pop-in): scans up to screen_top + 300 and bridges such
+//    gaps above the visible top edge (y >= screen_top + 6), plus keeps the top edge populated
+//    at screen_top + 10 while that is still below the peak.
+// 2. Softlock rescue only when falling (vy < 0): if an unreachable >135-unit gap still
+//    sits directly above the Doodler, smoothly fades in single-use bridges.
+static void ensure_reachable_gaps(void* game) {
     float* rect = field<float*>(game, offsets::kScreenRectPtr);
     float screen_top = rect ? (rect[1] + rect[3]) : 600.0f;
     float doodler_y  = field<float>(game, offsets::kDoodlerY);
     float doodler_vy = field<float>(game, offsets::kDoodlerVy);
+    float world_y    = field<float>(game, offsets::kWorldY);
+    if (world_y + doodler_y > g_peakClimbWorldY) g_peakClimbWorldY = world_y + doodler_y;
+    // Screen Y at or below which a platform counts as already climbed past.
+    const float climbed_y = g_peakClimbWorldY - world_y + 20.0f;
+
+    auto*& pool_b = field<void**>(game, offsets::kPoolBegin);
+    auto*& pool_e = field<void**>(game, offsets::kPoolEnd);
+    if ((pool_e - pool_b) <= 12) return; // keep healthy pool headroom
 
     // Collect Y coordinates of all currently landable platforms up to screen_top + 300
     float solid_y[64];
@@ -586,6 +596,7 @@ static void ensure_reachable_gaps(void* game) {
         float y1 = solid_y[i + 1];
         float gap = y1 - y0;
         if (gap <= 130.0f) continue;
+        if (y1 > climbed_y) break;  // sorted: this and every later gap is unclimbed level
 
         // Case 1: Gap extends above screen_top -> bridge strictly OFF-SCREEN above screen_top!
         if (y1 >= screen_top + 6.0f) {
@@ -622,7 +633,8 @@ static void ensure_reachable_gaps(void* game) {
 
     // Keep the top edge populated strictly off-screen (screen_top + 10)
     float top_y = solid_y[n_solid - 1];
-    if (top_y <= screen_top - 105.0f && added < 4 && (pool_e - pool_b) > 12) {
+    if (top_y <= screen_top - 105.0f && screen_top + 10.0f <= climbed_y && added < 4 &&
+        (pool_e - pool_b) > 12) {
         spawn_single_use_bridge(game, screen_top + 10.0f, false);
     }
 }
@@ -869,6 +881,7 @@ static void apply_fall_damage(void* game, int dmg) {
 static void hook_resetLevel(void* game) {
     g_doodlerSprite = nullptr;
     g_belowScreen.clear();  // extra platforms persist: the game object (ctor at 0x33cc90) lives for the whole app session
+    g_peakClimbWorldY   = 0.0f;
     g_lives             = kMaxLives;
     g_lifeRecoverTarget = 0.0f;
     g_peakScore         = 0.0f;
