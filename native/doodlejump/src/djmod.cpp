@@ -587,6 +587,17 @@ static void ensure_reachable_gaps(void* game) {
             }
         }
     }
+    // A live monster is a step too: the level expects bouncing off it. Killed ones are gone.
+    {
+        void** m_begin = field<void**>(game, offsets::kMonstersBegin);
+        void** m_end   = field<void**>(game, offsets::kMonstersEnd);
+        for (void** it = m_begin; it < m_end && n_solid < 64; ++it) {
+            void* m = *it;
+            if (!m || field<uint8_t>(m, 0x6d) == 0) continue;
+            float my = field<float>(m, 0x44);
+            if (my >= -20.0f && my <= screen_top + 300.0f) solid_y[n_solid++] = my;
+        }
+    }
     if (n_solid < 1) return;
     std::sort(solid_y, solid_y + n_solid);
 
