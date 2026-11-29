@@ -1,3 +1,9 @@
+## [1.7.1](https://github.com/Darkaxt/morphe-patches/compare/v1.7.0...v1.7.1) (2026-11-29)
+
+### 🐛 Bug Fixes
+
+* **doodlejump:** keep coins alive below the screen ([9fb8a44](https://github.com/Darkaxt/morphe-patches/commit/9fb8a4476001e1336e9314c6367a3dde50c18f5e))
+
 ## [1.7.0](https://github.com/Darkaxt/morphe-patches/compare/v1.6.4...v1.7.0) (2026-11-28)
 
 ### ✨ New Features
