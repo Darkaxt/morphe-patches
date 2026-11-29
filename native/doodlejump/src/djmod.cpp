@@ -163,7 +163,9 @@ constexpr size_t kMonsterPoolBegin   = 0x75d8; // void**
 constexpr size_t kMonsterPoolEnd     = 0x75e0; // void**
 constexpr size_t kSpecialsBegin      = 0x7638; // void** (theme objects, e.g. Winter icicle platforms)
 constexpr size_t kSpecialsEnd        = 0x7640; // void**
-constexpr size_t kCollectibleManager = 0x76e0; // per-kind pools: begin +24*kind, end +24*kind+8
+constexpr size_t kSpikePlatPool      = 0x76b0; // void** free list of kind-8 specials (spike/icicle platforms)
+constexpr size_t kHazardPool         = 0x76c8; // void** free list of kind-9 specials (hazards)
+constexpr size_t kCollectibleManager = 0x76e0;// per-kind pools: begin +24*kind, end +24*kind+8
 constexpr size_t kThemeId            = 0x2c0;  // int (0xd = Winter/Ice)
 constexpr size_t kUfoAudioTrack      = 0x6b40; // AudioTrack (+0x18 = uint8_t isPlaying)
 constexpr size_t kMonsterAudioTrack  = 0x6cc8; // AudioTrack (+0x18 = uint8_t isPlaying)
@@ -992,9 +994,9 @@ static void hook_cullOffscreen(void* game) {
     shield_list(offsets::kUFOsBegin,       offsets::kUFOsEnd,       0x20, 8,  false);
     shield_list(offsets::kBlackHolesBegin, offsets::kBlackHolesEnd, 0x04, 8,  false);
 
-    // Coins (CollectibleObject) live in the specials list, sorted by y. Vanilla cull pops the
-    // list front while its y < 0 and hands collectibles back to the collectible manager, so
-    // falling back down found them gone. Take collectibles of that below-screen front run
+    // Coins (CollectibleObject), spike/icicle platforms (kind 8) and hazards (kind 9) live in the
+    // specials list, sorted by y. Vanilla cull pops the list front while its y < 0 and returns
+    // them to their free lists, so falling back down found them gone. Take collectibles of that below-screen front run
     // (down to kEntityPersistMargin) out across orig_cullOffscreen and put them back in front,
     // in their original order. The manager pools pop without an empty check, so stop parking
     // while that kind's pool would drop under kCollectiblePoolMinFree.
@@ -1013,12 +1015,22 @@ static void hook_cullOffscreen(void* game) {
         void** run_begin = run_end - run_len;
         for (int i = run_len - 1; i >= 0; --i) {
             void* s = run_begin[i];
-            if (special_get_y(s) < -kEntityPersistMargin || !fn_asCollectible(s)) continue;
+            if (special_get_y(s) < -kEntityPersistMargin) continue;
             int kind = special_get_kind(s);
-            if (kind < 0 || kind > 12) continue;
-            void** pool_b = *reinterpret_cast<void***>(mgr + 24 * kind);
-            void** pool_e = *reinterpret_cast<void***>(mgr + 24 * kind + 8);
-            if ((pool_e - pool_b) < kCollectiblePoolMinFree) break;
+            uint8_t* pool;  // {begin, end} of the free list this object returns to when culled
+            if (kind == 8) {
+                pool = static_cast<uint8_t*>(game) + offsets::kSpikePlatPool;
+            } else if (kind == 9) {
+                pool = static_cast<uint8_t*>(game) + offsets::kHazardPool;
+            } else if (kind >= 0 && kind <= 12 && fn_asCollectible(s)) {
+                pool = mgr + 24 * kind;
+            } else {
+                continue;
+            }
+            // Spawners pop these free lists without an empty check, too.
+            void** pool_b = *reinterpret_cast<void***>(pool);
+            void** pool_e = *reinterpret_cast<void***>(pool + 8);
+            if ((pool_e - pool_b) < kCollectiblePoolMinFree) continue;
             keep[i] = true;
         }
         void** dst = run_begin;
