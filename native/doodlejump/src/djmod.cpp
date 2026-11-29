@@ -89,6 +89,7 @@ constexpr uintptr_t kConvertTouch      = 0x2dff80;
 constexpr uintptr_t kResetLevel        = 0x2ee3b0;
 constexpr uintptr_t kRecyclePlatform   = 0x2f36b0;
 constexpr uintptr_t kRecycleBonus      = 0x2f9054;
+constexpr uintptr_t kAsCollectible     = 0x2e68c0; // CollectibleObject* (void* special), null if not one
 constexpr uintptr_t kRecycleMonster    = 0x2f9218;
 constexpr uintptr_t kRecycleUFO        = 0x2f9538;
 constexpr uintptr_t kUpdateGameplay    = 0x2f5c60;
@@ -162,6 +163,7 @@ constexpr size_t kMonsterPoolBegin   = 0x75d8; // void**
 constexpr size_t kMonsterPoolEnd     = 0x75e0; // void**
 constexpr size_t kSpecialsBegin      = 0x7638; // void** (theme objects, e.g. Winter icicle platforms)
 constexpr size_t kSpecialsEnd        = 0x7640; // void**
+constexpr size_t kCollectibleManager = 0x76e0; // per-kind pools: begin +24*kind, end +24*kind+8
 constexpr size_t kThemeId            = 0x2c0;  // int (0xd = Winter/Ice)
 constexpr size_t kUfoAudioTrack      = 0x6b40; // AudioTrack (+0x18 = uint8_t isPlaying)
 constexpr size_t kMonsterAudioTrack  = 0x6cc8; // AudioTrack (+0x18 = uint8_t isPlaying)
@@ -265,6 +267,8 @@ static RecyclePlatformFn fn_recycleUFO        = nullptr;
 static PlatformResetFn   fn_platformReset     = nullptr;
 static PlatformSetTypeFn fn_platformSetType   = nullptr;
 static RecyclePlatformFn fn_platformSetAttach = nullptr;
+using AsCollectibleFn = void* (*)(void*);
+static AsCollectibleFn   fn_asCollectible     = nullptr;
 static GetFloatFn        fn_getScreenHeight   = nullptr;
 static GetFloatFn        fn_getTopInset       = nullptr;
 static SetFloatFn        fn_setAspectRatio    = nullptr;
@@ -332,6 +336,14 @@ static float special_get_y(void* obj) {
     if (!vtbl || !vtbl[4]) return -9999.0f;
     using Fn = float (*)(void*);
     return reinterpret_cast<Fn>(vtbl[4])(obj);
+}
+
+// Object kind (vfunc 0x10); for collectibles it also indexes the manager's pools.
+static int special_get_kind(void* obj) {
+    auto** vtbl = *reinterpret_cast<void***>(obj);
+    if (!vtbl || !vtbl[2]) return -1;
+    using Fn = int (*)(void*);
+    return reinterpret_cast<Fn>(vtbl[2])(obj);
 }
 
 static float special_get_x(void* obj, int stype) {
@@ -614,6 +626,7 @@ static void ensure_reachable_gaps(void* game) {
 }
 
 static constexpr float kPlatformParkMargin  = 1700.0f; // item sits above its platform, so it stays inside the 1800 shield
+static constexpr ptrdiff_t kCollectiblePoolMinFree = 6; // never let parked coins drain a manager pool
 static constexpr float kEntityPersistMargin = 1800.0f; // Keep bonuses/monsters/UFOs/black holes alive ~3 screens above & below
 
 // Keep looping Monster & UFO proximity sounds strictly synced to on-screen visibility
@@ -979,7 +992,56 @@ static void hook_cullOffscreen(void* game) {
     shield_list(offsets::kUFOsBegin,       offsets::kUFOsEnd,       0x20, 8,  false);
     shield_list(offsets::kBlackHolesBegin, offsets::kBlackHolesEnd, 0x04, 8,  false);
 
+    // Coins (CollectibleObject) live in the specials list, sorted by y. Vanilla cull pops the
+    // list front while its y < 0 and hands collectibles back to the collectible manager, so
+    // falling back down found them gone. Take collectibles of that below-screen front run
+    // (down to kEntityPersistMargin) out across orig_cullOffscreen and put them back in front,
+    // in their original order. The manager pools pop without an empty check, so stop parking
+    // while that kind's pool would drop under kCollectiblePoolMinFree.
+    void* parked_specials[48];
+    int n_parked_specials = 0;
+    {
+        auto*& sb = field<void**>(game, offsets::kSpecialsBegin);
+        auto*& se = field<void**>(game, offsets::kSpecialsEnd);
+        uint8_t* mgr = static_cast<uint8_t*>(game) + offsets::kCollectibleManager;
+        void** run_end = sb;
+        while (run_end < se && *run_end && special_get_y(*run_end) < 0.0f) ++run_end;
+        // Prefer the collectibles nearest the screen: walk the run top-down.
+        bool keep[48] = {};
+        int run_len = static_cast<int>(run_end - sb);
+        if (run_len > 48) run_len = 48;  // only the top 48 of an unusually long run are candidates
+        void** run_begin = run_end - run_len;
+        for (int i = run_len - 1; i >= 0; --i) {
+            void* s = run_begin[i];
+            if (special_get_y(s) < -kEntityPersistMargin || !fn_asCollectible(s)) continue;
+            int kind = special_get_kind(s);
+            if (kind < 0 || kind > 12) continue;
+            void** pool_b = *reinterpret_cast<void***>(mgr + 24 * kind);
+            void** pool_e = *reinterpret_cast<void***>(mgr + 24 * kind + 8);
+            if ((pool_e - pool_b) < kCollectiblePoolMinFree) break;
+            keep[i] = true;
+        }
+        void** dst = run_begin;
+        for (int i = 0; i < run_len; ++i) {
+            if (keep[i]) parked_specials[n_parked_specials++] = run_begin[i];
+            else *dst++ = run_begin[i];
+        }
+        if (n_parked_specials) {
+            std::memmove(dst, run_end, static_cast<size_t>(se - run_end) * sizeof(void*));
+            se = dst + (se - run_end);
+        }
+    }
+
     orig_cullOffscreen(game);
+
+    if (n_parked_specials) {
+        // Slots were freed above and the cull only shrinks the list, so this never overflows.
+        auto*& sb = field<void**>(game, offsets::kSpecialsBegin);
+        auto*& se = field<void**>(game, offsets::kSpecialsEnd);
+        std::memmove(sb + n_parked_specials, sb, static_cast<size_t>(se - sb) * sizeof(void*));
+        std::memcpy(sb, parked_specials, static_cast<size_t>(n_parked_specials) * sizeof(void*));
+        se += n_parked_specials;
+    }
 
     for (int i = 0; i < n_shielded; ++i) {
         *shielded[i].ptr -= kShieldShift;
@@ -1465,6 +1527,7 @@ static void djmod_init() {
     fn_scrollWorld       = reinterpret_cast<ScrollWorldFn>(g_base + offsets::kScrollWorld);
     fn_recyclePlatform   = reinterpret_cast<RecyclePlatformFn>(g_base + offsets::kRecyclePlatform);
     fn_recycleBonus      = reinterpret_cast<RecyclePlatformFn>(g_base + offsets::kRecycleBonus);
+    fn_asCollectible     = reinterpret_cast<AsCollectibleFn>(g_base + offsets::kAsCollectible);
     fn_recycleMonster    = reinterpret_cast<RecyclePlatformFn>(g_base + offsets::kRecycleMonster);
     fn_recycleUFO        = reinterpret_cast<RecyclePlatformFn>(g_base + offsets::kRecycleUFO);
     fn_platformReset     = reinterpret_cast<PlatformResetFn>(g_base + offsets::kPlatformReset);
