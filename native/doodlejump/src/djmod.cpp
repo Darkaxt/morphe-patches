@@ -881,6 +881,47 @@ static void hook_resetLevel(void* game) {
     orig_resetLevel(game);
 }
 
+#ifdef DJ_DIAG
+// Logs every collectible handed back to the manager, with the caller, to find who removes coins.
+using RecycleFn = void (*)(void* mgr, void* obj);
+static RecycleFn orig_recycleCollectible = nullptr;
+static void hook_recycleCollectible(void* mgr, void* obj) {
+    uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - g_base;
+    if (obj) {
+        __android_log_print(ANDROID_LOG_INFO, "DJDiag", "RECYCLE caller=0x%lx kind=%d y=%.1f obj=%p",
+                            static_cast<unsigned long>(caller), special_get_kind(obj), special_get_y(obj), obj);
+    }
+    orig_recycleCollectible(mgr, obj);
+}
+#endif
+
+// The free list a game+0x7638 special returns to when culled ({begin, end} pointers), or null
+// when it is not one we keep below the screen: spike/icicle platforms (kind 8), hazards (kind 9)
+// and collectibles (per-kind pools in the collectible manager).
+static uint8_t* special_free_list(void* game, void* s) {
+    int kind = special_get_kind(s);
+    if (kind == 8) return static_cast<uint8_t*>(game) + offsets::kSpikePlatPool;
+    if (kind == 9) return static_cast<uint8_t*>(game) + offsets::kHazardPool;
+    if (kind >= 0 && kind <= 12 && fn_asCollectible(s))
+        return static_cast<uint8_t*>(game) + offsets::kCollectibleManager + 24 * kind;
+    return nullptr;
+}
+
+// Spawners pop these free lists without an empty check, so leave headroom in them.
+static bool free_list_has_headroom(uint8_t* pool) {
+    void** b = *reinterpret_cast<void***>(pool);
+    void** e = *reinterpret_cast<void***>(pool + 8);
+    return (e - b) >= kCollectiblePoolMinFree;
+}
+
+// Coin standing on `plat` (platform +0x40 holds either a bonus or a collectible), or null.
+static void* platform_coin(void* game, void* plat) {
+    void* att = field<void*>(plat, 0x40);
+    if (att && list_contains(game, offsets::kSpecialsBegin, offsets::kSpecialsEnd, att) &&
+        fn_asCollectible(att)) return att;
+    return nullptr;
+}
+
 static void hook_cullOffscreen(void* game) {
     if (g_scrollingDown) {
         return;
@@ -895,8 +936,13 @@ static void hook_cullOffscreen(void* game) {
     // with their item, down to kPlatformParkMargin. Vanilla cull only inspects the lowest platform
     // and stops at the first one on screen, so take them out of the list across orig_cullOffscreen
     // and put them back afterwards. Past the margin, strip the item and save the bare platform.
+    // The same goes for platforms carrying a coin: vanilla cull knocks the coin loose (it tumbles
+    // away under gravity) before recycling the platform. Keep such a platform together with its coin.
     void* parked[64];
     int n_parked = 0;
+    void* coin_plats[64];  // parked platforms carrying a coin, with that coin
+    void* plat_coins[64];
+    int n_coin_plats = 0;
     {
         auto*& pb = field<void**>(game, offsets::kPlatformsBegin);
         auto*& pe = field<void**>(game, offsets::kPlatformsEnd);
@@ -914,6 +960,16 @@ static void hook_cullOffscreen(void* game) {
                 }
                 strip_bonus(game, p, riding);
                 n_bonus -= 1;
+            } else if (p && p != protected_plat && py < -6.0f && py >= -kPlatformParkMargin &&
+                       n_parked < 64) {
+                void* coin = platform_coin(game, p);
+                uint8_t* pool = coin ? special_free_list(game, coin) : nullptr;
+                if (pool && free_list_has_headroom(pool)) {
+                    coin_plats[n_coin_plats] = p;
+                    plat_coins[n_coin_plats++] = coin;
+                    parked[n_parked++] = p;
+                    continue;
+                }
             }
             *dst++ = p;
         }
@@ -1005,7 +1061,6 @@ static void hook_cullOffscreen(void* game) {
     {
         auto*& sb = field<void**>(game, offsets::kSpecialsBegin);
         auto*& se = field<void**>(game, offsets::kSpecialsEnd);
-        uint8_t* mgr = static_cast<uint8_t*>(game) + offsets::kCollectibleManager;
         void** run_end = sb;
         while (run_end < se && *run_end && special_get_y(*run_end) < 0.0f) ++run_end;
         // Prefer the collectibles nearest the screen: walk the run top-down.
@@ -1015,23 +1070,14 @@ static void hook_cullOffscreen(void* game) {
         void** run_begin = run_end - run_len;
         for (int i = run_len - 1; i >= 0; --i) {
             void* s = run_begin[i];
-            if (special_get_y(s) < -kEntityPersistMargin) continue;
-            int kind = special_get_kind(s);
-            uint8_t* pool;  // {begin, end} of the free list this object returns to when culled
-            if (kind == 8) {
-                pool = static_cast<uint8_t*>(game) + offsets::kSpikePlatPool;
-            } else if (kind == 9) {
-                pool = static_cast<uint8_t*>(game) + offsets::kHazardPool;
-            } else if (kind >= 0 && kind <= 12 && fn_asCollectible(s)) {
-                pool = mgr + 24 * kind;
-            } else {
+            // A coin on a parked platform always stays with it (its free list was checked above).
+            if (std::find(plat_coins, plat_coins + n_coin_plats, s) != plat_coins + n_coin_plats) {
+                keep[i] = true;
                 continue;
             }
-            // Spawners pop these free lists without an empty check, too.
-            void** pool_b = *reinterpret_cast<void***>(pool);
-            void** pool_e = *reinterpret_cast<void***>(pool + 8);
-            if ((pool_e - pool_b) < kCollectiblePoolMinFree) continue;
-            keep[i] = true;
+            if (special_get_y(s) < -kEntityPersistMargin) continue;
+            uint8_t* pool = special_free_list(game, s);
+            if (pool && free_list_has_headroom(pool)) keep[i] = true;
         }
         void** dst = run_begin;
         for (int i = 0; i < run_len; ++i) {
@@ -1041,6 +1087,16 @@ static void hook_cullOffscreen(void* game) {
         if (n_parked_specials) {
             std::memmove(dst, run_end, static_cast<size_t>(se - run_end) * sizeof(void*));
             se = dst + (se - run_end);
+        }
+        // A below-screen coin left out (past the 48 candidates) goes back to its pool now; unlink
+        // it so its parked platform never knocks a recycled object loose later.
+        for (int j = 0; j < n_coin_plats; ++j) {
+            void* c = plat_coins[j];
+            if (special_get_y(c) < 0.0f &&
+                std::find(parked_specials, parked_specials + n_parked_specials, c) ==
+                    parked_specials + n_parked_specials) {
+                field<void*>(coin_plats[j], 0x40) = nullptr;
+            }
         }
     }
 
@@ -1068,6 +1124,22 @@ static void hook_cullOffscreen(void* game) {
         __android_log_print(ANDROID_LOG_INFO, "DJDiag", "PARK n=%d poolfree=%d saved=%d", n_parked,
                             (int)(field<void**>(game, offsets::kPoolEnd) - field<void**>(game, offsets::kPoolBegin)),
                             (int)g_belowScreen.size());
+    }
+    static int s_frame = 0;
+    if (n_parked_specials && (++s_frame % 10) == 0) {
+        __android_log_print(ANDROID_LOG_INFO, "DJDiag", "TRACK worldY=%.1f parked0_y=%.1f n=%d",
+                            field<float>(game, offsets::kWorldY), special_get_y(parked_specials[0]),
+                            n_parked_specials);
+    }
+    static int s_lastSpecParked = -1;
+    if (n_parked_specials != s_lastSpecParked) {
+        s_lastSpecParked = n_parked_specials;
+        void** sb = field<void**>(game, offsets::kSpecialsBegin);
+        void** se = field<void**>(game, offsets::kSpecialsEnd);
+        __android_log_print(ANDROID_LOG_INFO, "DJDiag", "SPECPARK n=%d specials=%d front_y=%.1f front_kind=%d",
+                            n_parked_specials, (int)(se - sb),
+                            (se > sb && *sb) ? special_get_y(*sb) : 0.0f,
+                            (se > sb && *sb) ? special_get_kind(*sb) : -1);
     }
 #endif
 
@@ -1564,6 +1636,9 @@ static void djmod_init() {
         ok &= arm64_hook::install(reinterpret_cast<void*>(g_base + offsets::kRenderHUD),       hook_renderHUD,       &orig_renderHUD);
         ok &= arm64_hook::install(reinterpret_cast<void*>(g_base + offsets::kDrawSprite),      hook_drawSprite,      &orig_drawSprite);
         ok &= arm64_hook::install(reinterpret_cast<void*>(g_base + offsets::kTriggerGameOver), hook_triggerGameOver, &orig_triggerGameOver);
+#ifdef DJ_DIAG
+        ok &= arm64_hook::install(reinterpret_cast<void*>(g_base + 0x2e66ac), hook_recycleCollectible, &orig_recycleCollectible);
+#endif
     }
 
     if (g_mod_cfg.foldable_view != 0) {
