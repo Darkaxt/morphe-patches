@@ -1,3 +1,9 @@
+## [1.7.4](https://github.com/Darkaxt/morphe-patches/compare/v1.7.3...v1.7.4) (2026-11-29)
+
+### 🐛 Bug Fixes
+
+* **doodlejump:** only bridge gaps in already-climbed height ([8cef1c5](https://github.com/Darkaxt/morphe-patches/commit/8cef1c5635ac460de9f493adea02fe6191019d90))
+
 ## [1.7.3](https://github.com/Darkaxt/morphe-patches/compare/v1.7.2...v1.7.3) (2026-11-29)
 
 ### 🐛 Bug Fixes
