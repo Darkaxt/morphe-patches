@@ -1,3 +1,9 @@
+## [1.7.3](https://github.com/Darkaxt/morphe-patches/compare/v1.7.2...v1.7.3) (2026-11-29)
+
+### 🐛 Bug Fixes
+
+* **doodlejump:** keep coin-carrying platforms below the screen ([6708a2e](https://github.com/Darkaxt/morphe-patches/commit/6708a2eace575c450b57d7548ec24e55853f0723))
+
 ## [1.7.2](https://github.com/Darkaxt/morphe-patches/compare/v1.7.1...v1.7.2) (2026-11-29)
 
 ### 🐛 Bug Fixes
