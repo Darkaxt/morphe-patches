@@ -1,3 +1,9 @@
+## [1.7.5](https://github.com/Darkaxt/morphe-patches/compare/v1.7.4...v1.7.5) (2026-11-29)
+
+### 🐛 Bug Fixes
+
+* **doodlejump:** count live monsters as steps in the gap filler ([6a2b505](https://github.com/Darkaxt/morphe-patches/commit/6a2b505c87f81106475be8473079011a1ddde2df))
+
 ## [1.7.4](https://github.com/Darkaxt/morphe-patches/compare/v1.7.3...v1.7.4) (2026-11-29)
 
 ### 🐛 Bug Fixes
