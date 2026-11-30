@@ -90,6 +90,7 @@ constexpr uintptr_t kResetLevel        = 0x2ee3b0;
 constexpr uintptr_t kRecyclePlatform   = 0x2f36b0;
 constexpr uintptr_t kRecycleBonus      = 0x2f9054;
 constexpr uintptr_t kAsCollectible     = 0x2e68c0; // CollectibleObject* (void* special), null if not one
+constexpr uintptr_t kMultiObjectProxyVtbl = 0x742e50; // vptr of MultiObjectProxy (platform +0x40 egg+coin group)
 constexpr uintptr_t kRecycleMonster    = 0x2f9218;
 constexpr uintptr_t kRecycleUFO        = 0x2f9538;
 constexpr uintptr_t kUpdateGameplay    = 0x2f5c60;
@@ -912,8 +913,14 @@ static RecycleFn orig_recycleCollectible = nullptr;
 static void hook_recycleCollectible(void* mgr, void* obj) {
     uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - g_base;
     if (obj) {
-        __android_log_print(ANDROID_LOG_INFO, "DJDiag", "RECYCLE caller=0x%lx kind=%d y=%.1f obj=%p",
-                            static_cast<unsigned long>(caller), special_get_kind(obj), special_get_y(obj), obj);
+        int k = special_get_kind(obj);
+        long pfree = -1;
+        if (k >= 0 && k <= 16) {
+            uint8_t* pool = static_cast<uint8_t*>(mgr) + 24 * k;
+            pfree = static_cast<long>(*reinterpret_cast<void***>(pool + 8) - *reinterpret_cast<void***>(pool));
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DJDiag", "RECYCLE caller=0x%lx kind=%d y=%.1f obj=%p poolfree=%ld",
+                            static_cast<unsigned long>(caller), k, special_get_y(obj), obj, pfree);
     }
     orig_recycleCollectible(mgr, obj);
 }
@@ -938,12 +945,28 @@ static bool free_list_has_headroom(uint8_t* pool) {
     return (e - b) >= kCollectiblePoolMinFree;
 }
 
-// Coin standing on `plat` (platform +0x40 holds either a bonus or a collectible), or null.
-static void* platform_coin(void* game, void* plat) {
+// Collectibles standing on `plat`, written to out[0..max) (count returned). Platform +0x40 holds
+// a bonus, a single collectible, or a MultiObjectProxy (kind 10, e.g. an Easter egg with a coin)
+// whose children vector sits at +0x10/+0x18. Only children still in the specials list count.
+static int platform_coins(void* game, void* plat, void** out, int max) {
     void* att = field<void*>(plat, 0x40);
-    if (att && list_contains(game, offsets::kSpecialsBegin, offsets::kSpecialsEnd, att) &&
-        fn_asCollectible(att)) return att;
-    return nullptr;
+    if (!att || max <= 0) return 0;
+    if (*reinterpret_cast<void**>(att) == reinterpret_cast<void*>(g_base + offsets::kMultiObjectProxyVtbl)) {
+        int n = 0;
+        void** b = field<void**>(att, 0x10);
+        void** e = field<void**>(att, 0x18);
+        for (void** it = b; it < e && n < max; ++it) {
+            void* c = *it;
+            if (c && list_contains(game, offsets::kSpecialsBegin, offsets::kSpecialsEnd, c) &&
+                fn_asCollectible(c)) out[n++] = c;
+        }
+        return n;
+    }
+    if (list_contains(game, offsets::kSpecialsBegin, offsets::kSpecialsEnd, att) && fn_asCollectible(att)) {
+        out[0] = att;
+        return 1;
+    }
+    return 0;
 }
 
 static void hook_cullOffscreen(void* game) {
@@ -964,7 +987,7 @@ static void hook_cullOffscreen(void* game) {
     // away under gravity) before recycling the platform. Keep such a platform together with its coin.
     void* parked[64];
     int n_parked = 0;
-    void* coin_plats[64];  // parked platforms carrying a coin, with that coin
+    void* coin_plats[64];  // parked platforms carrying coins/eggs, one entry per collectible
     void* plat_coins[64];
     int n_coin_plats = 0;
     {
@@ -986,11 +1009,18 @@ static void hook_cullOffscreen(void* game) {
                 n_bonus -= 1;
             } else if (p && p != protected_plat && py < -6.0f && py >= -kPlatformParkMargin &&
                        n_parked < 64) {
-                void* coin = platform_coin(game, p);
-                uint8_t* pool = coin ? special_free_list(game, coin) : nullptr;
-                if (pool && free_list_has_headroom(pool)) {
-                    coin_plats[n_coin_plats] = p;
-                    plat_coins[n_coin_plats++] = coin;
+                void* coins[8];
+                int nc = platform_coins(game, p, coins, n_coin_plats + 8 <= 64 ? 8 : 64 - n_coin_plats);
+                bool ok = nc > 0;
+                for (int k = 0; k < nc && ok; ++k) {
+                    uint8_t* pool = special_free_list(game, coins[k]);
+                    ok = pool && free_list_has_headroom(pool);
+                }
+                if (ok) {
+                    for (int k = 0; k < nc; ++k) {
+                        coin_plats[n_coin_plats] = p;
+                        plat_coins[n_coin_plats++] = coins[k];
+                    }
                     parked[n_parked++] = p;
                     continue;
                 }
@@ -1110,7 +1140,74 @@ static void hook_cullOffscreen(void* game) {
         }
     }
 
+#ifdef DJ_DIAG
+    // Egg/coin attachment trace: once per object as it nears the bottom, who carries it.
+    static void* s_seen[64]; static int s_seenN = 0;
+    static void* s_tumbled[64]; static int s_tumN = 0;
+    auto diag_scan = [&](const char* tag, bool tumble_only) {
+        void** sb = field<void**>(game, offsets::kSpecialsBegin);
+        void** se = field<void**>(game, offsets::kSpecialsEnd);
+        auto log_obj = [&](void* s) {
+            int k = special_get_kind(s);
+            if (k < 0 || k > 16 || !fn_asCollectible(s)) return;
+            float y = special_get_y(s);
+            uint8_t tum = field<uint8_t>(s, 0x68);
+            bool seen = std::find(s_seen, s_seen + s_seenN, s) != s_seen + s_seenN;
+            bool tseen = std::find(s_tumbled, s_tumbled + s_tumN, s) != s_tumbled + s_tumN;
+            if (tumble_only) {
+                if (!tum || tseen) return;
+                s_tumbled[s_tumN++ % 64] = s; if (s_tumN >= 64) s_tumN = 0;
+            } else {
+                if (y > 40.0f || seen) return;
+                s_seen[s_seenN++ % 64] = s; if (s_seenN >= 64) s_seenN = 0;
+            }
+            void* owner = nullptr; int where = 0;
+            for (void** it = field<void**>(game, offsets::kPlatformsBegin); it < field<void**>(game, offsets::kPlatformsEnd); ++it)
+                if (*it && field<void*>(*it, 0x40) == s) { owner = *it; where = 1; break; }
+            if (!owner) for (int i = 0; i < n_parked; ++i) if (field<void*>(parked[i], 0x40) == s) { owner = parked[i]; where = 2; break; }
+            bool sp = std::find(parked_specials, parked_specials + n_parked_specials, s) != parked_specials + n_parked_specials;
+            __android_log_print(ANDROID_LOG_INFO, "DJDiag",
+                "%s kind=%d y=%.1f tum=%d sp=%d owner=%p where=%d oy=%.1f otype=%d prot=%d",
+                tag, k, y, tum, sp ? 1 : 0, owner, where,
+                owner ? field<float>(owner, offsets::kPlatY) : 0.0f,
+                owner ? field<int>(owner, offsets::kPlatType) : -1,
+                owner == protected_plat ? 1 : 0);
+        };
+        for (void** it = sb; it < se; ++it) if (*it) log_obj(*it);
+        for (int i = 0; i < n_parked_specials; ++i) log_obj(parked_specials[i]);
+    };
+    {
+        static void* s_attSeen[32]; static int s_attN = 0;
+        for (void** it = field<void**>(game, offsets::kPlatformsBegin); it < field<void**>(game, offsets::kPlatformsEnd); ++it) {
+            void* p = *it;
+            if (!p || field<float>(p, offsets::kPlatY) > 20.0f) continue;
+            void* att = field<void*>(p, 0x40);
+            if (!att) continue;
+            if (std::find(s_attSeen, s_attSeen + 32, att) != s_attSeen + 32) continue;
+            s_attSeen[s_attN++ % 32] = att; if (s_attN >= 32) s_attN = 0;
+            uintptr_t vt = reinterpret_cast<uintptr_t>(*reinterpret_cast<void**>(att)) - g_base;
+            bool insp = list_contains(game, offsets::kSpecialsBegin, offsets::kSpecialsEnd, att);
+            bool inb = list_contains(game, offsets::kBonusesBegin, offsets::kBonusesEnd, att);
+            char buf[256]; int n = 0;
+            for (int off = 0; off < 0x140 && n < 200; off += 8) {
+                void* q = field<void*>(att, off);
+                if (q && list_contains(game, offsets::kSpecialsBegin, offsets::kSpecialsEnd, q))
+                    n += snprintf(buf + n, sizeof(buf) - n, " +0x%x->k%d", off, special_get_kind(q));
+            }
+            buf[n] = 0;
+            __android_log_print(ANDROID_LOG_INFO, "DJDiag", "ATT plat=%p py=%.1f ptype=%d att=%p vt=0x%lx insp=%d inb=%d kind=%d refs:%s",
+                p, field<float>(p, offsets::kPlatY), field<int>(p, offsets::kPlatType), att,
+                static_cast<unsigned long>(vt), insp, inb, insp ? special_get_kind(att) : -1, buf);
+        }
+    }
+    diag_scan("NEAR", false);
+    diag_scan("TUMBLE_PRE", true);
+#endif
     orig_cullOffscreen(game);
+
+#ifdef DJ_DIAG
+    diag_scan("TUMBLE_POST", true);
+#endif
 
     for (int i = 0; i < n_cand; ++i) {
         if (list_contains(game, offsets::kPlatformsBegin, offsets::kPlatformsEnd, cand[i].plat)) continue;
