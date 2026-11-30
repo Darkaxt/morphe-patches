@@ -1,3 +1,9 @@
+## [1.7.10](https://github.com/Darkaxt/morphe-patches/compare/v1.7.9...v1.7.10) (2026-11-30)
+
+### 🐛 Bug Fixes
+
+* **thelonging:** restore intro camera patch ([0650073](https://github.com/Darkaxt/morphe-patches/commit/0650073912aec3cbcd605784c54a2e3ff8b42b36))
+
 ## [1.7.9](https://github.com/Darkaxt/morphe-patches/compare/v1.7.8...v1.7.9) (2026-11-30)
 
 ### 🐛 Bug Fixes
