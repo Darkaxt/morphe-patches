@@ -1,3 +1,9 @@
+## [1.7.8](https://github.com/Darkaxt/morphe-patches/compare/v1.7.7...v1.7.8) (2026-11-30)
+
+### 🐛 Bug Fixes
+
+* **doodlejump:** no bottom safety bridge over a platform about to be restored ([a5d9478](https://github.com/Darkaxt/morphe-patches/commit/a5d947864e743cd5b09ac4d911ead0f476f8c727))
+
 ## [1.7.7](https://github.com/Darkaxt/morphe-patches/compare/v1.7.6...v1.7.7) (2026-11-30)
 
 ### 🐛 Bug Fixes
