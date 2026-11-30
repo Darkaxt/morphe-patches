@@ -1,3 +1,9 @@
+## [1.7.9](https://github.com/Darkaxt/morphe-patches/compare/v1.7.8...v1.7.9) (2026-11-30)
+
+### 🐛 Bug Fixes
+
+* **thelonging:** remove intro camera patch that letterboxed the whole game to 16:9 ([74770f5](https://github.com/Darkaxt/morphe-patches/commit/74770f56ad50eff6223528fc4ca412c29dffb2b8))
+
 ## [1.7.8](https://github.com/Darkaxt/morphe-patches/compare/v1.7.7...v1.7.8) (2026-11-30)
 
 ### 🐛 Bug Fixes
