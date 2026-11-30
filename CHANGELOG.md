@@ -1,3 +1,9 @@
+## [1.7.6](https://github.com/Darkaxt/morphe-patches/compare/v1.7.5...v1.7.6) (2026-11-30)
+
+### 🐛 Bug Fixes
+
+* **doodlejump:** record each culled platform once ([f80f026](https://github.com/Darkaxt/morphe-patches/commit/f80f0260f4f781dc5be9ffd7db155e1b6028a8ae))
+
 ## [1.7.5](https://github.com/Darkaxt/morphe-patches/compare/v1.7.4...v1.7.5) (2026-11-29)
 
 ### 🐛 Bug Fixes
