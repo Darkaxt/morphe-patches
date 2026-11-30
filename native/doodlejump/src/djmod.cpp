@@ -220,6 +220,23 @@ struct Vec2 {
 
 // Endless Fall & 3-Lives state
 static std::vector<SavedPlatform> g_belowScreen;
+#ifdef DJ_DIAG
+#include <cstdio>
+// Ring of recent platform save/restore/spawn events, dumped when overlapping platforms appear.
+struct DiagEv { char tag; int type; float x, wy, py, wnow; void* p; };
+static DiagEv g_ev[256]; static unsigned g_evN = 0;
+static void diag_ev(char tag, int type, float x, float wy, float py, float wnow, void* p) {
+    g_ev[g_evN++ & 255] = DiagEv{tag, type, x, wy, py, wnow, p};
+}
+static void diag_dump_ring() {
+    unsigned start = g_evN > 256 ? g_evN - 256 : 0;
+    for (unsigned i = start; i < g_evN; ++i) {
+        const DiagEv& e = g_ev[i & 255];
+        __android_log_print(ANDROID_LOG_INFO, "DJDiag", "EV#%u %c t=%d x=%.1f wy=%.1f py=%.1f wnow=%.1f p=%p",
+                            i, e.tag, e.type, e.x, e.wy, e.py, e.wnow, e.p);
+    }
+}
+#endif
 static const void* g_doodlerSprite = nullptr;  // sprite renderWorld last drew for the Doodler
 static int   g_lives             = kMaxLives;
 static float g_lifeRecoverTarget = 0.0f;
@@ -513,6 +530,10 @@ static void spawn_single_use_bridge(void* game, float new_y, bool fade_in) {
     fn_platformReset(p);
     fn_platformSetType(p, 3); // single-use disappearing platform
     field<float>(p, offsets::kPlatX)         = pick_non_overlapping_x(game, new_y);
+#ifdef DJ_DIAG
+    diag_ev('B', 3, field<float>(p, offsets::kPlatX), field<float>(game, offsets::kWorldY) + new_y, new_y,
+            field<float>(game, offsets::kWorldY), p);
+#endif
     field<float>(p, offsets::kPlatY)         = new_y;
     field<int>(p, offsets::kPlatMoveMode)    = 0;
     field<float>(p, offsets::kPlatMoveSpeed) = 0.0f;
@@ -843,6 +864,9 @@ static void scroll_down_with_history(void* game, float scroll_down) {
         field<float>(p, offsets::kPlatMoveSpeed) = sp.moveSpeed;
 
         insert_platform_sorted(game, p);
+#ifdef DJ_DIAG
+        diag_ev('R', sp.type, sp.x, sp.worldY, sp.worldY - cur_world_y, cur_world_y, p);
+#endif
         g_belowScreen.pop_back();
         restored++;
     }
@@ -861,7 +885,10 @@ static void scroll_down_with_history(void* game, float scroll_down) {
         }
         // Spawn strictly below the visible area (y = -12) whenever the lowest landable
         // platform has risen >= 105 units above the bottom edge while falling down.
-        if (min_y >= 105.0f && cur_world_y > 10.0f &&
+        // Skip it when a saved platform sits just below: it is restored within a few frames and
+        // would land on top of the bridge.
+        bool saved_just_below = !g_belowScreen.empty() && g_belowScreen.back().worldY >= cur_world_y - 120.0f;
+        if (min_y >= 105.0f && cur_world_y > 10.0f && !saved_just_below &&
             (field<void**>(game, offsets::kPoolEnd) - field<void**>(game, offsets::kPoolBegin)) > 12) {
             spawn_single_use_bridge(game, -12.0f, false);
         }
@@ -1221,6 +1248,9 @@ static void hook_cullOffscreen(void* game) {
                    (ins != g_belowScreen.begin() &&
                     std::fabs((ins - 1)->worldY - sp.worldY) < 2.0f && std::fabs((ins - 1)->x - sp.x) < 4.0f);
         if (!dup) g_belowScreen.insert(ins, sp);
+#ifdef DJ_DIAG
+        diag_ev(dup ? 'd' : 'S', sp.type, sp.x, sp.worldY, sp.worldY - cur_world_y, cur_world_y, cand[i].plat);
+#endif
     }
 
     if (n_parked_specials) {
@@ -1261,6 +1291,41 @@ static void hook_cullOffscreen(void* game) {
                             n_parked_specials, (int)(se - sb),
                             (se > sb && *sb) ? special_get_y(*sb) : 0.0f,
                             (se > sb && *sb) ? special_get_kind(*sb) : -1);
+    }
+#endif
+
+#ifdef DJ_DIAG
+    {
+        static int s_dumps = 0;
+        static int s_cool = 0;
+        if (s_cool > 0) --s_cool;
+        void** b = field<void**>(game, offsets::kPlatformsBegin);
+        void** e = field<void**>(game, offsets::kPlatformsEnd);
+        int hits = 0;
+        for (void** i = b; i < e; ++i) {
+            if (!*i) continue;
+            for (void** j = i + 1; j < e; ++j) {
+                if (!*j) continue;
+                float dy = std::fabs(field<float>(*i, offsets::kPlatY) - field<float>(*j, offsets::kPlatY));
+                float dx = std::fabs(field<float>(*i, offsets::kPlatX) - field<float>(*j, offsets::kPlatX));
+                if (dy < 10.0f && dx < 20.0f) {
+                    if (s_cool == 0 && hits < 12) {
+                        __android_log_print(ANDROID_LOG_INFO, "DJDiag",
+                            "OVERLAP a=%p t=%d x=%.1f y=%.1f br=%d u5c=%d mm=%d | b=%p t=%d x=%.1f y=%.1f br=%d u5c=%d mm=%d wnow=%.1f",
+                            *i, field<int>(*i, offsets::kPlatType), field<float>(*i, offsets::kPlatX), field<float>(*i, offsets::kPlatY),
+                            field<int>(*i, offsets::kPlatBroken), field<int>(*i, 0x5c), field<int>(*i, offsets::kPlatMoveMode),
+                            *j, field<int>(*j, offsets::kPlatType), field<float>(*j, offsets::kPlatX), field<float>(*j, offsets::kPlatY),
+                            field<int>(*j, offsets::kPlatBroken), field<int>(*j, 0x5c), field<int>(*j, offsets::kPlatMoveMode),
+                            cur_world_y);
+                    }
+                    ++hits;
+                }
+            }
+        }
+        if (hits && s_cool == 0) {
+            if (s_dumps < 3) { ++s_dumps; diag_dump_ring(); }
+            s_cool = 300;
+        }
     }
 #endif
 
