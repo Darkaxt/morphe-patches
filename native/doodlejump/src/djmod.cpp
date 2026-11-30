@@ -1002,7 +1002,13 @@ static void hook_cullOffscreen(void* game) {
 
     void** begin = field<void**>(game, offsets::kPlatformsBegin);
     void** end   = field<void**>(game, offsets::kPlatformsEnd);
-    for (void** it = begin; it < end; ++it) {
+    // Below-screen platforms to remember for the way back down. Vanilla cull removes them only
+    // from the bottom of the list, so one further up can sit below the screen for several frames
+    // (or fall through it after breaking); record each one once, when the cull really removes it.
+    struct CullCandidate { void* plat; SavedPlatform sp; };
+    CullCandidate cand[64];
+    int n_cand = 0;
+    for (void** it = begin; it < end && n_cand < 64; ++it) {
         void* p = *it;
         if (!p || p == protected_plat) continue;
         float py = field<float>(p, offsets::kPlatY);
@@ -1013,33 +1019,13 @@ static void hook_cullOffscreen(void* game) {
         if (type == 2 && broken != 0) continue;
         if (type == 3 && field<int>(p, 0x5c) != 0) continue; // don't save already-used single-use platforms
 
-        SavedPlatform sp;
-        sp.worldY    = cur_world_y + py;
-        sp.x         = field<float>(p, offsets::kPlatX);
-        sp.type      = type;
-        sp.moveMode  = field<int>(p, offsets::kPlatMoveMode);
-        sp.moveSpeed = field<float>(p, offsets::kPlatMoveSpeed);
-
-        // Insert in sorted ascending worldY order (avoiding near-duplicate entries)
-        auto ins = std::lower_bound(
-            g_belowScreen.begin(), g_belowScreen.end(), sp.worldY,
-            [](const SavedPlatform& a, float wy) { return a.worldY < wy; });
-        bool dup = false;
-        if (ins != g_belowScreen.end() &&
-            std::fabs(ins->worldY - sp.worldY) < 2.0f &&
-            std::fabs(ins->x - sp.x) < 4.0f) {
-            dup = true;
-        }
-        if (!dup && ins != g_belowScreen.begin()) {
-            auto prev = ins - 1;
-            if (std::fabs(prev->worldY - sp.worldY) < 2.0f &&
-                std::fabs(prev->x - sp.x) < 4.0f) {
-                dup = true;
-            }
-        }
-        if (!dup) {
-            g_belowScreen.insert(ins, sp);
-        }
+        CullCandidate& c = cand[n_cand++];
+        c.plat         = p;
+        c.sp.worldY    = cur_world_y + py;
+        c.sp.x         = field<float>(p, offsets::kPlatX);
+        c.sp.type      = type;
+        c.sp.moveMode  = field<int>(p, offsets::kPlatMoveMode);
+        c.sp.moveSpeed = field<float>(p, offsets::kPlatMoveSpeed);
     }
 
     // Keep bonuses, alive monsters, UFOs, and black holes persistent below the screen
@@ -1125,6 +1111,20 @@ static void hook_cullOffscreen(void* game) {
     }
 
     orig_cullOffscreen(game);
+
+    for (int i = 0; i < n_cand; ++i) {
+        if (list_contains(game, offsets::kPlatformsBegin, offsets::kPlatformsEnd, cand[i].plat)) continue;
+        const SavedPlatform& sp = cand[i].sp;
+        // Insert in sorted ascending worldY order (avoiding near-duplicate entries)
+        auto ins = std::lower_bound(
+            g_belowScreen.begin(), g_belowScreen.end(), sp.worldY,
+            [](const SavedPlatform& a, float wy) { return a.worldY < wy; });
+        bool dup = (ins != g_belowScreen.end() &&
+                    std::fabs(ins->worldY - sp.worldY) < 2.0f && std::fabs(ins->x - sp.x) < 4.0f) ||
+                   (ins != g_belowScreen.begin() &&
+                    std::fabs((ins - 1)->worldY - sp.worldY) < 2.0f && std::fabs((ins - 1)->x - sp.x) < 4.0f);
+        if (!dup) g_belowScreen.insert(ins, sp);
+    }
 
     if (n_parked_specials) {
         // Slots were freed above and the cull only shrinks the list, so this never overflows.
